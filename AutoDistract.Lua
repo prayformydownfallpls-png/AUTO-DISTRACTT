@@ -1,6 +1,8 @@
 
+
 -- AUTO DISTRACT - UPDATED VERSION
--- Client-side testing for your own Roblox game.
+-- Client-side testing for an experience you own or are authorized to test.
+-- Noclip and CFrame movement remain client-side and cannot override server rules.
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -199,7 +201,7 @@ UserInputService.InputEnded:Connect(function(input)
 end)
 
 -- NOCLIP
--- Safe Hide automatically activates this.
+-- Client-side only: the server may still enforce collisions.
 local function setNoclip(enabled)
     local char = getCharacter()
     if not char then return end
@@ -212,8 +214,9 @@ local function setNoclip(enabled)
                 end
                 part.CanCollide = false
             else
-                if originalCollisions[part] ~= nil then
-                    part.CanCollide = originalCollisions[part]
+                local oldValue = originalCollisions[part]
+                if oldValue ~= nil then
+                    part.CanCollide = oldValue
                     originalCollisions[part] = nil
                 end
             end
@@ -225,11 +228,29 @@ local function shouldNoclip()
     return safeHide or manualNoclip
 end
 
+-- Reapply every simulation step and to newly-added character parts.
 RunService.Stepped:Connect(function()
-    if running then
-        setNoclip(shouldNoclip())
+    if running and shouldNoclip() then
+        setNoclip(true)
     end
 end)
+
+local function hookCharacter(char)
+    char.DescendantAdded:Connect(function(part)
+        if part:IsA("BasePart") and shouldNoclip() then
+            if originalCollisions[part] == nil then
+                originalCollisions[part] = part.CanCollide
+            end
+            part.CanCollide = false
+        end
+    end)
+    task.defer(function()
+        if shouldNoclip() then setNoclip(true) end
+    end)
+end
+
+if player.Character then hookCharacter(player.Character) end
+player.CharacterAdded:Connect(hookCharacter)
 
 -- MOVEMENT HELPERS
 local function stopVelocity()
@@ -300,7 +321,50 @@ local function returnToHide()
     return false
 end
 
--- FIND PHYSICAL OBJECT
+-- FIND A COVERED PHYSICAL OBJECT
+local function isElevatorObject(object)
+    local node = object
+    while node and node ~= workspace do
+        local name = string.lower(node.Name)
+        if string.find(name, "elevator", 1, true)
+            or string.find(name, "lift", 1, true) then
+            return true
+        end
+        node = node.Parent
+    end
+    return false
+end
+
+local function hasNearbyCover(object)
+    -- Reject objects sitting in a wide-open area. Check four horizontal
+    -- directions for nearby map geometry, excluding the candidate itself.
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local exclusions = {object}
+    local char = getCharacter()
+    if char then table.insert(exclusions, char) end
+    params.FilterDescendantsInstances = exclusions
+    params.IgnoreWater = true
+
+    local directions = {
+        Vector3.new(1, 0, 0), Vector3.new(-1, 0, 0),
+        Vector3.new(0, 0, 1), Vector3.new(0, 0, -1)
+    }
+    local blocked = 0
+    local origin = object.Position
+    local half = object.Size * 0.5
+
+    for _, direction in ipairs(directions) do
+        local extent = math.abs(direction.X) * half.X
+            + math.abs(direction.Z) * half.Z
+        local startPosition = origin + direction * (extent + 0.25)
+        local result = workspace:Raycast(startPosition, direction * 12, params)
+        if result then blocked += 1 end
+    end
+
+    return blocked >= 2
+end
+
 local function findNearestObject()
     local root = getRoot()
     if not root then return nil end
@@ -310,21 +374,19 @@ local function findNearestObject()
     local char = getCharacter()
 
     for _, object in ipairs(workspace:GetDescendants()) do
-        if object:IsA("BasePart")
-            and object.Parent
-            and object.CanQuery
+        if object:IsA("BasePart") and object.Parent
+            and (object.CanCollide or object.CanQuery)
             and object ~= root
-            and not (char and object:IsDescendantOf(char)) then
+            and not (char and object:IsDescendantOf(char))
+            and not isElevatorObject(object) then
 
             local size = object.Size
             local largest = math.max(size.X, size.Y, size.Z)
             local smallest = math.min(size.X, size.Y, size.Z)
 
-            -- Ignore tiny details and enormous map surfaces.
             if smallest >= 2 and largest <= 40 then
                 local isCharacterPart = false
                 local ancestor = object.Parent
-
                 while ancestor and ancestor ~= workspace do
                     if ancestor:FindFirstChildOfClass("Humanoid") then
                         isCharacterPart = true
@@ -334,10 +396,8 @@ local function findNearestObject()
                 end
 
                 if not isCharacterPart then
-                    local distance =
-                        (root.Position - object.Position).Magnitude
-
-                    if distance < nearestDistance then
+                    local distance = (root.Position - object.Position).Magnitude
+                    if distance < nearestDistance and hasNearbyCover(object) then
                         nearestDistance = distance
                         nearest = object
                     end
@@ -349,35 +409,39 @@ local function findNearestObject()
     return nearest
 end
 
--- SAFE HIDE
+-- SAFE HIDE: place the root at the physical object's centre, not above it.
 local function findAndEnterHide()
     local object = findNearestObject()
-    if not object or not object.Parent then
-        return false
-    end
+    if not object or not object.Parent then return false end
 
     hiddenObject = object
     hiddenCFrame = nil
-
-    -- Noclip before gliding into the object.
     setNoclip(true)
+    status.Text = "Entering covered hiding object..."
 
-    status.Text = "Gliding into hiding object..."
-
-    local success = glideTo(object.CFrame, HIDE_GLIDE_TIME)
-
+    local target = object.CFrame
+    local success = glideTo(target, HIDE_GLIDE_TIME)
     local root = getRoot()
-    if not success or not root then
+    if not success or not root or not object.Parent then
+        hiddenObject = nil
         return false
     end
 
-    if not hiddenObject or not hiddenObject.Parent then
+    -- Confirm we reached the inside of the selected part, not its top.
+    local localPosition = object.CFrame:PointToObjectSpace(root.Position)
+    local half = object.Size * 0.5
+    local inside = math.abs(localPosition.X) <= half.X + 1.5
+        and math.abs(localPosition.Y) <= half.Y + 1.5
+        and math.abs(localPosition.Z) <= half.Z + 1.5
+
+    if not inside then
+        hiddenObject = nil
+        hiddenCFrame = nil
         return false
     end
 
     hiddenCFrame = root.CFrame
-    status.Text = "Inside hiding object!"
-
+    status.Text = "Inside covered hiding object!"
     return true
 end
 
@@ -388,12 +452,20 @@ task.spawn(function()
                 hiddenObject = nil
                 hiddenCFrame = nil
 
-                status.Text = "Searching for hiding object..."
+                status.Text = "Searching for a covered hiding object..."
 
-                findAndEnterHide()
+                if not findAndEnterHide() then
+                    status.Text = "No covered spot yet - searching again..."
+                    task.wait(1.2)
+                end
             else
                 -- Keep noclip active while hiding.
                 setNoclip(true)
+                if not hasNearbyCover(hiddenObject) then
+                    hiddenObject = nil
+                    hiddenCFrame = nil
+                    status.Text = "Hiding spot exposed - finding another..."
+                end
             end
         end
 
@@ -544,23 +616,33 @@ task.spawn(function()
 end)
 
 -- FLOOR DETECTION
+-- Scan PlayerGui and CoreGui because some experiences place HUDs in either.
 local function getDisplayedFloor()
-    for _, item in ipairs(playerGui:GetDescendants()) do
-        if item:IsA("TextLabel")
-            or item:IsA("TextButton")
-            or item:IsA("TextBox") then
+    local roots = {playerGui}
+    local ok, coreGui = pcall(function()
+        return game:GetService("CoreGui")
+    end)
+    if ok and coreGui then table.insert(roots, coreGui) end
 
-            local number = string.match(
-                string.upper(item.Text),
-                "FLOOR%s*(%d+)"
-            )
-
-            if number then
-                return tonumber(number)
+    for _, guiRoot in ipairs(roots) do
+        local okItems, items = pcall(function()
+            return guiRoot:GetDescendants()
+        end)
+        if okItems and items then
+            for _, item in ipairs(items) do
+                if item:IsA("TextLabel") or item:IsA("TextButton")
+                    or item:IsA("TextBox") then
+                    local okText, rawText = pcall(function() return item.Text end)
+                    if okText and type(rawText) == "string" then
+                        local text = string.upper(rawText)
+                        text = string.gsub(text, "<[^>]->", "")
+                        local number = string.match(text, "FLOOR%s*[:%-]?%s*(%d+)")
+                        if number then return tonumber(number) end
+                    end
+                end
             end
         end
     end
-
     return nil
 end
 
@@ -576,6 +658,7 @@ local function onNewFloor(floorNumber)
 
     safeHide = true
     autoStartPending = true
+    setNoclip(true)
 
     updateButtons()
 
