@@ -1,10 +1,7 @@
 
---[[
-    AUTODISTRACT
-    Client-side testing script for your own Roblox game.
-]]
+-- AUTO DISTRACT - UPDATED VERSION
+-- Client-side testing for your own Roblox game.
 
--- SERVICES
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
@@ -19,7 +16,7 @@ local playerGui = player:WaitForChild("PlayerGui")
 -- SETTINGS
 local FLOOR_CHECK_DELAY = 0.5
 local ENCOUNTER_DELAY = 3
-local ENCOUNTER_VISIT_TIME = 0.2
+local ENCOUNTER_VISIT_TIME = 0.5
 local HIDE_GLIDE_TIME = 1.2
 local ENCOUNTER_HEIGHT = 10
 
@@ -27,16 +24,15 @@ local ENCOUNTER_HEIGHT = 10
 local safeHide = false
 local autoEncounter = false
 local manualNoclip = false
-local noclipActive = false
-
 local detectedFloor = nil
+
 local hiddenObject = nil
 local hiddenCFrame = nil
 local autoStartPending = false
-
-local character = player.Character
-local originalCollisions = {}
+local encounterBusy = false
 local running = true
+
+local originalCollisions = {}
 
 -- TWISTED NAMES
 local twistedNames = {
@@ -53,35 +49,25 @@ local twistedNames = {
 }
 
 local twistedLookup = {}
+
 for _, name in ipairs(twistedNames) do
     twistedLookup[string.lower(name)] = true
 end
 
--- CHARACTER HELPERS
+-- CHARACTER
 local function getCharacter()
-    character = player.Character
-    return character
+    return player.Character
 end
 
 local function getRoot()
     local char = getCharacter()
     if not char then return nil end
-
     return char:FindFirstChild("HumanoidRootPart")
 end
 
-player.CharacterAdded:Connect(function(newCharacter)
-    character = newCharacter
-    originalCollisions = {}
-    hiddenObject = nil
-    hiddenCFrame = nil
-end)
-
 -- GUI
 local oldGui = playerGui:FindFirstChild("AutoDistractGUI")
-if oldGui then
-    oldGui:Destroy()
-end
+if oldGui then oldGui:Destroy() end
 
 local gui = Instance.new("ScreenGui")
 gui.Name = "AutoDistractGUI"
@@ -89,7 +75,7 @@ gui.ResetOnSpawn = false
 gui.Parent = playerGui
 
 local frame = Instance.new("Frame")
-frame.Size = UDim2.new(0, 290, 0, 300)
+frame.Size = UDim2.fromOffset(290, 300)
 frame.Position = UDim2.new(0.04, 0, 0.3, 0)
 frame.BackgroundColor3 = Color3.fromRGB(28, 20, 38)
 frame.BorderSizePixel = 0
@@ -116,40 +102,37 @@ title.Parent = frame
 
 local floorLabel = Instance.new("TextLabel")
 floorLabel.Size = UDim2.new(1, -20, 0, 25)
-floorLabel.Position = UDim2.new(0, 10, 0, 43)
+floorLabel.Position = UDim2.fromOffset(10, 43)
 floorLabel.BackgroundTransparency = 1
 floorLabel.Text = "Floor: Waiting..."
 floorLabel.TextColor3 = Color3.fromRGB(220, 210, 230)
 floorLabel.TextSize = 13
-floorLabel.Font = Enum.Font.Gotham
 floorLabel.Parent = frame
 
 local status = Instance.new("TextLabel")
 status.Size = UDim2.new(1, -20, 0, 35)
-status.Position = UDim2.new(0, 10, 0, 70)
+status.Position = UDim2.fromOffset(10, 70)
 status.BackgroundTransparency = 1
-status.Text = "Status: Ready"
+status.Text = "Ready"
 status.TextColor3 = Color3.fromRGB(190, 180, 200)
 status.TextSize = 12
-status.Font = Enum.Font.Gotham
 status.TextWrapped = true
 status.Parent = frame
 
 local function makeButton(text, y)
     local button = Instance.new("TextButton")
     button.Size = UDim2.new(1, -30, 0, 38)
-    button.Position = UDim2.new(0, 15, 0, y)
+    button.Position = UDim2.fromOffset(15, y)
     button.BackgroundColor3 = Color3.fromRGB(65, 45, 80)
-    button.TextColor3 = Color3.fromRGB(255, 255, 255)
+    button.TextColor3 = Color3.new(1, 1, 1)
     button.TextSize = 13
     button.Font = Enum.Font.GothamBold
     button.Text = text
-    button.AutoButtonColor = true
     button.Parent = frame
 
-    local buttonCorner = Instance.new("UICorner")
-    buttonCorner.CornerRadius = UDim.new(0, 7)
-    buttonCorner.Parent = button
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, 7)
+    c.Parent = button
 
     return button
 end
@@ -187,7 +170,6 @@ local startPosition
 title.InputBegan:Connect(function(input)
     if input.UserInputType == Enum.UserInputType.MouseButton1
         or input.UserInputType == Enum.UserInputType.Touch then
-
         dragging = true
         dragStart = input.Position
         startPosition = frame.Position
@@ -200,7 +182,6 @@ UserInputService.InputChanged:Connect(function(input)
         or input.UserInputType == Enum.UserInputType.Touch
     ) then
         local delta = input.Position - dragStart
-
         frame.Position = UDim2.new(
             startPosition.X.Scale,
             startPosition.X.Offset + delta.X,
@@ -218,9 +199,8 @@ UserInputService.InputEnded:Connect(function(input)
 end)
 
 -- NOCLIP
+-- Safe Hide automatically activates this.
 local function setNoclip(enabled)
-    noclipActive = enabled
-
     local char = getCharacter()
     if not char then return end
 
@@ -231,24 +211,41 @@ local function setNoclip(enabled)
                     originalCollisions[part] = part.CanCollide
                 end
                 part.CanCollide = false
-            elseif originalCollisions[part] ~= nil then
-                part.CanCollide = originalCollisions[part]
-                originalCollisions[part] = nil
+            else
+                if originalCollisions[part] ~= nil then
+                    part.CanCollide = originalCollisions[part]
+                    originalCollisions[part] = nil
+                end
             end
         end
     end
 end
 
-RunService.Stepped:Connect(function()
-    if not running then return end
+local function shouldNoclip()
+    return safeHide or manualNoclip
+end
 
-    setNoclip(safeHide or manualNoclip)
+RunService.Stepped:Connect(function()
+    if running then
+        setNoclip(shouldNoclip())
+    end
 end)
 
--- GLIDE MOVEMENT
-local function glideTo(targetCFrame, duration)
+-- MOVEMENT HELPERS
+local function stopVelocity()
+    local root = getRoot()
+    if root then
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.AssemblyAngularVelocity = Vector3.zero
+    end
+end
+
+local function glideTo(target, duration)
     local root = getRoot()
     if not root then return false end
+
+    -- Noclip is enabled before movement.
+    setNoclip(shouldNoclip())
 
     local tween = TweenService:Create(
         root,
@@ -257,16 +254,53 @@ local function glideTo(targetCFrame, duration)
             Enum.EasingStyle.Sine,
             Enum.EasingDirection.InOut
         ),
-        {CFrame = targetCFrame}
+        {CFrame = target}
     )
 
     tween:Play()
-    tween.Completed:Wait()
+    local result = tween.Completed:Wait()
 
-    return true
+    stopVelocity()
+
+    return result == Enum.PlaybackState.Completed
 end
 
--- FIND A SUITABLE PHYSICAL OBJECT
+-- DIRECT RETURN WITH VERIFICATION
+local function returnToHide()
+    if not hiddenObject or not hiddenObject.Parent then
+        return false
+    end
+
+    if not hiddenCFrame then
+        return false
+    end
+
+    local root = getRoot()
+    if not root then return false end
+
+    setNoclip(true)
+
+    -- Retry the return movement if the first attempt fails.
+    for attempt = 1, 4 do
+        root = getRoot()
+        if not root then return false end
+
+        root.CFrame = hiddenCFrame
+        stopVelocity()
+
+        task.wait(0.2)
+
+        root = getRoot()
+        if root and
+            (root.Position - hiddenCFrame.Position).Magnitude < 4 then
+            return true
+        end
+    end
+
+    return false
+end
+
+-- FIND PHYSICAL OBJECT
 local function findNearestObject()
     local root = getRoot()
     if not root then return nil end
@@ -282,24 +316,24 @@ local function findNearestObject()
             and object ~= root
             and not (char and object:IsDescendantOf(char)) then
 
-            -- Avoid tiny pieces and enormous map surfaces.
             local size = object.Size
             local largest = math.max(size.X, size.Y, size.Z)
             local smallest = math.min(size.X, size.Y, size.Z)
 
+            -- Ignore tiny details and enormous map surfaces.
             if smallest >= 2 and largest <= 40 then
-                local belongsToCharacter = false
-
+                local isCharacterPart = false
                 local ancestor = object.Parent
+
                 while ancestor and ancestor ~= workspace do
                     if ancestor:FindFirstChildOfClass("Humanoid") then
-                        belongsToCharacter = true
+                        isCharacterPart = true
                         break
                     end
                     ancestor = ancestor.Parent
                 end
 
-                if not belongsToCharacter then
+                if not isCharacterPart then
                     local distance =
                         (root.Position - object.Position).Magnitude
 
@@ -315,44 +349,59 @@ local function findNearestObject()
     return nearest
 end
 
--- SAFE HIDE LOOP
+-- SAFE HIDE
+local function findAndEnterHide()
+    local object = findNearestObject()
+    if not object or not object.Parent then
+        return false
+    end
+
+    hiddenObject = object
+    hiddenCFrame = nil
+
+    -- Noclip before gliding into the object.
+    setNoclip(true)
+
+    status.Text = "Gliding into hiding object..."
+
+    local success = glideTo(object.CFrame, HIDE_GLIDE_TIME)
+
+    local root = getRoot()
+    if not success or not root then
+        return false
+    end
+
+    if not hiddenObject or not hiddenObject.Parent then
+        return false
+    end
+
+    hiddenCFrame = root.CFrame
+    status.Text = "Inside hiding object!"
+
+    return true
+end
+
 task.spawn(function()
     while running do
-        if safeHide then
-            local root = getRoot()
+        if safeHide and not encounterBusy then
+            if not hiddenObject or not hiddenObject.Parent then
+                hiddenObject = nil
+                hiddenCFrame = nil
 
-            if root then
-                if not hiddenObject or not hiddenObject.Parent then
-                    hiddenObject = nil
-                    hiddenCFrame = nil
+                status.Text = "Searching for hiding object..."
 
-                    status.Text = "Searching for a hiding object..."
-
-                    local object = findNearestObject()
-
-                    if object and object.Parent then
-                        hiddenObject = object
-
-                        -- Glide into the middle of the object's hitbox.
-                        local target = object.CFrame
-
-                        glideTo(target, HIDE_GLIDE_TIME)
-
-                        root = getRoot()
-                        if root and hiddenObject and hiddenObject.Parent then
-                            hiddenCFrame = root.CFrame
-                            status.Text = "Hidden inside object!"
-                        end
-                    end
-                end
+                findAndEnterHide()
+            else
+                -- Keep noclip active while hiding.
+                setNoclip(true)
             end
         end
 
-        task.wait(0.5)
+        task.wait(0.4)
     end
 end)
 
--- FIND TWISTED MODELS
+-- TWISTED DETECTION
 local function isTwisted(model)
     if not model:IsA("Model") then return false end
 
@@ -360,14 +409,10 @@ local function isTwisted(model)
         return true
     end
 
-    local name = string.lower(model.Name)
-    local strippedName = string.match(name, "^twisted%s+(.+)$")
+    local strippedName =
+        string.match(string.lower(model.Name), "^twisted%s+(.+)$")
 
-    if strippedName and twistedLookup[strippedName] then
-        return true
-    end
-
-    return false
+    return strippedName ~= nil and twistedLookup[strippedName] == true
 end
 
 local function getTwistedPart(model)
@@ -396,11 +441,79 @@ local function getTwisteds()
     return found
 end
 
--- AUTO ENCOUNTER LOOP
+-- AUTO ENCOUNTER
+local function visitTwisted(twisted)
+    if not safeHide or not autoEncounter then
+        return
+    end
+
+    if not hiddenObject or not hiddenObject.Parent or not hiddenCFrame then
+        status.Text = "No saved hiding position!"
+        return
+    end
+
+    local root = getRoot()
+    local part = twisted.part
+
+    if not root or not part or not part.Parent then
+        return
+    end
+
+    encounterBusy = true
+
+    -- Save the original hiding position for this visit.
+    local savedHidePosition = hiddenCFrame
+
+    setNoclip(true)
+    status.Text = "Visiting " .. twisted.model.Name
+
+    -- Move above the Twisted.
+    root.CFrame = CFrame.new(
+        part.Position + Vector3.new(0, ENCOUNTER_HEIGHT, 0)
+    )
+    stopVelocity()
+
+    task.wait(ENCOUNTER_VISIT_TIME)
+
+    -- Always attempt to return before the next visit.
+    status.Text = "Returning to hiding position..."
+
+    local returned = false
+
+    for attempt = 1, 4 do
+        root = getRoot()
+        if not root then break end
+
+        root.CFrame = savedHidePosition
+        stopVelocity()
+
+        task.wait(0.2)
+
+        root = getRoot()
+
+        if root and
+            (root.Position - savedHidePosition.Position).Magnitude < 4 then
+            returned = true
+            break
+        end
+    end
+
+    encounterBusy = false
+
+    if returned then
+        status.Text = "Returned to hiding position!"
+    else
+        status.Text = "Return failed - stopping encounters!"
+        autoEncounter = false
+        updateButtons()
+    end
+end
+
 task.spawn(function()
     while running do
         if autoEncounter and safeHide and hiddenObject
-            and hiddenObject.Parent and hiddenCFrame then
+            and hiddenObject.Parent and hiddenCFrame
+            and not encounterBusy then
 
             local twisteds = getTwisteds()
 
@@ -409,37 +522,23 @@ task.spawn(function()
                 task.wait(1)
             else
                 for _, twisted in ipairs(twisteds) do
-                    if not running or not autoEncounter or not safeHide then
+                    if not autoEncounter or not safeHide then
                         break
                     end
 
-                    local root = getRoot()
-                    local part = twisted.part
-
-                    if root and part and part.Parent
-                        and hiddenObject and hiddenObject.Parent then
-
-                        local encounterPosition =
-                            part.Position + Vector3.new(0, ENCOUNTER_HEIGHT, 0)
-
-                        -- Visit the Twisted.
-                        root.CFrame = CFrame.new(encounterPosition)
-
-                        task.wait(ENCOUNTER_VISIT_TIME)
-
-                        -- Return to the hiding position.
-                        root = getRoot()
-
-                        if root and hiddenCFrame then
-                            root.CFrame = hiddenCFrame
-                        end
+                    if hiddenObject and hiddenObject.Parent then
+                        visitTwisted(twisted)
+                    else
+                        autoEncounter = false
+                        updateButtons()
+                        break
                     end
 
                     task.wait(ENCOUNTER_DELAY)
                 end
             end
         else
-            task.wait(0.3)
+            task.wait(0.2)
         end
     end
 end)
@@ -465,7 +564,6 @@ local function getDisplayedFloor()
     return nil
 end
 
--- NEW FLOOR HANDLER
 local function onNewFloor(floorNumber)
     detectedFloor = floorNumber
 
@@ -481,19 +579,17 @@ local function onNewFloor(floorNumber)
 
     updateButtons()
 
-    print("AutoDistract: New floor detected:", floorNumber)
+    print("New floor:", floorNumber)
 end
 
--- FLOOR SCANNER
 task.spawn(function()
     while running do
         local floorNumber = getDisplayedFloor()
 
-        if floorNumber then
-            if detectedFloor == nil
-                or floorNumber > detectedFloor then
-                onNewFloor(floorNumber)
-            end
+        if floorNumber and (
+            detectedFloor == nil or floorNumber > detectedFloor
+        ) then
+            onNewFloor(floorNumber)
         end
 
         task.wait(FLOOR_CHECK_DELAY)
@@ -503,26 +599,19 @@ end)
 -- AUTOMATIC ENCOUNTER START
 task.spawn(function()
     while running do
-        if autoStartPending
-            and safeHide
-            and hiddenObject
-            and hiddenObject.Parent
+        if autoStartPending and safeHide
+            and hiddenObject and hiddenObject.Parent
             and hiddenCFrame then
 
             autoStartPending = false
-
             task.wait(0.5)
 
             if safeHide and hiddenObject and hiddenObject.Parent then
                 autoEncounter = true
-
                 updateButtons()
-                status.Text = "Auto Encounter started!"
 
-                print(
-                    "AutoDistract: Encounter enabled on floor:",
-                    detectedFloor
-                )
+                status.Text = "Auto Encounter started!"
+                print("Encounter started on floor:", detectedFloor)
             end
         end
 
@@ -537,11 +626,13 @@ hideButton.MouseButton1Click:Connect(function()
     if safeHide then
         hiddenObject = nil
         hiddenCFrame = nil
-        status.Text = "Searching for a hiding object..."
+        setNoclip(true)
+        status.Text = "Safe Hide enabled..."
     else
         autoEncounter = false
         hiddenObject = nil
         hiddenCFrame = nil
+        setNoclip(manualNoclip)
         status.Text = "Safe Hide disabled."
     end
 
@@ -549,13 +640,20 @@ hideButton.MouseButton1Click:Connect(function()
 end)
 
 encounterButton.MouseButton1Click:Connect(function()
-    autoEncounter = not autoEncounter
-
-    if autoEncounter then
+    if not autoEncounter then
         safeHide = true
         autoStartPending = false
-        status.Text = "Waiting for hiding position..."
+
+        if not hiddenObject or not hiddenObject.Parent then
+            hiddenObject = nil
+            hiddenCFrame = nil
+            status.Text = "Finding hiding position first..."
+        else
+            autoEncounter = true
+            status.Text = "Auto Encounter enabled!"
+        end
     else
+        autoEncounter = false
         status.Text = "Auto Encounter disabled."
     end
 
@@ -564,6 +662,7 @@ end)
 
 noclipButton.MouseButton1Click:Connect(function()
     manualNoclip = not manualNoclip
+    setNoclip(shouldNoclip())
     updateButtons()
 end)
 
@@ -582,8 +681,19 @@ stopButton.MouseButton1Click:Connect(function()
     status.Text = "All features stopped."
 end)
 
+-- RESPAWN HANDLING
+player.CharacterAdded:Connect(function()
+    hiddenObject = nil
+    hiddenCFrame = nil
+    originalCollisions = {}
+
+    if safeHide then
+        status.Text = "Respawned - finding hiding object..."
+    end
+end)
+
 -- INITIALISE
 updateButtons()
-
 status.Text = "AutoDistract ready!"
-print("AutoDistract loaded successfully!")
+
+print("AutoDistract updated successfully!")
