@@ -20,7 +20,7 @@ local FLOOR_CHECK_DELAY = 0.5
 local ENCOUNTER_DELAY = 3
 local ENCOUNTER_VISIT_TIME = 0.5
 local HIDE_GLIDE_TIME = 1.2
-local ENCOUNTER_HEIGHT = 10
+local ENCOUNTER_HEIGHT = 25
 
 -- STATE
 local safeHide = false
@@ -228,7 +228,8 @@ local function shouldNoclip()
     return safeHide or manualNoclip
 end
 
--- Reapply every simulation step and to newly-added character parts.
+-- Reapply locally every simulation step and to newly-added character parts.
+-- This cannot override server-authoritative collision or movement checks.
 RunService.Stepped:Connect(function()
     if running and shouldNoclip() then
         setNoclip(true)
@@ -427,21 +428,36 @@ local function findAndEnterHide()
         return false
     end
 
-    -- Confirm we reached the inside of the selected part, not its top.
-    local localPosition = object.CFrame:PointToObjectSpace(root.Position)
-    local half = object.Size * 0.5
-    local inside = math.abs(localPosition.X) <= half.X + 1.5
-        and math.abs(localPosition.Y) <= half.Y + 1.5
-        and math.abs(localPosition.Z) <= half.Z + 1.5
+    -- Verify the server has not immediately corrected the local movement.
+    -- A client-side position check cannot prove the game considers this safe.
+    local function rootIsInside(part, characterRoot)
+        if not part or not part.Parent or not characterRoot then return false end
+        local localPosition = part.CFrame:PointToObjectSpace(characterRoot.Position)
+        local half = part.Size * 0.5
+        local margin = 0.75
+        return math.abs(localPosition.X) <= half.X + margin
+            and math.abs(localPosition.Y) <= half.Y + margin
+            and math.abs(localPosition.Z) <= half.Z + margin
+    end
 
-    if not inside then
+    if not rootIsInside(object, root) then
         hiddenObject = nil
         hiddenCFrame = nil
+        status.Text = "Could not enter object - retrying..."
+        return false
+    end
+
+    task.wait(0.6)
+    root = getRoot()
+    if not rootIsInside(object, root) then
+        hiddenObject = nil
+        hiddenCFrame = nil
+        status.Text = "Position was corrected - retrying..."
         return false
     end
 
     hiddenCFrame = root.CFrame
-    status.Text = "Inside covered hiding object!"
+    status.Text = "Position held inside object (local check)."
     return true
 end
 
@@ -539,10 +555,10 @@ local function visitTwisted(twisted)
     setNoclip(true)
     status.Text = "Visiting " .. twisted.model.Name
 
-    -- Move above the Twisted.
-    root.CFrame = CFrame.new(
-        part.Position + Vector3.new(0, ENCOUNTER_HEIGHT, 0)
-    )
+    -- Move higher above the Twisted to reduce contact with its hitbox.
+    -- This remains a client-side CFrame change; the server may correct it.
+    local encounterPosition = part.Position + Vector3.new(0, ENCOUNTER_HEIGHT, 0)
+    root.CFrame = CFrame.lookAt(encounterPosition, part.Position)
     stopVelocity()
 
     task.wait(ENCOUNTER_VISIT_TIME)
